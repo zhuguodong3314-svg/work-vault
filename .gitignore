@@ -1,0 +1,13 @@
+# Local runtime data & secrets (never commit)
+.work-vault/
+*.local.json
+*.bak
+*.tmp*
+*.log
+*.csv
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+node_modules/
