@@ -224,7 +224,7 @@ function Populate-Buttons {
   }
 
   $BtnList.Children.Clear()
-  foreach ($sc in $cfg.shortcuts) {
+  foreach ($sc in ($cfg.shortcuts | Select-Object -First 8)) {
     $sp = New-Object System.Windows.Controls.StackPanel
     $sp.Orientation = 'Horizontal'
 

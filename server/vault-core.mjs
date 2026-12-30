@@ -973,198 +973,167 @@ function safeMoveFile(src, dst) {
   }
 }
 
-export async function triageInbox({ mode = 'plan', useLlm = false, useLocalLlm = false, maxItems = 50 } = {}) {
+export async function triageInbox({ mode = 'plan', useLlm = false, useLocalLlm = false, maxItems = 60 } = {}) {
   const enableAi = Boolean(useLlm || useLocalLlm);
   const cfg = loadConfig();
-  const inboxDir = path.join(cfg.workspaceRoot, '00-收件箱（飞书与临时文件）');
+  const root = cfg.workspaceRoot;
+  const inboxDir = path.join(root, '00-收件箱（飞书与临时文件）');
   if (!fs.existsSync(inboxDir)) {
-    return { mode, totalScanned: 0, proposals: [], message: '收件箱目录不存在。' };
+    return { mode, totalInboxFiles: 0, scanned: 0, proposedMoveCount: 0, unmatchedCount: 0, proposals: [], applied: [], message: '收件箱目录不存在。' };
   }
   const projects = loadProjects();
-  const modelMap = new Map();
-  for (const p of projects) {
-    const code = String(p['产品型号'] || '').trim().toUpperCase();
-    if (code && code.length >= 3 && !modelMap.has(code)) {
-      modelMap.set(code, p);
-    }
-  }
+  const memory = loadDecisionMemory();
 
-  const allInbox = [];
-  walkFiles(inboxDir, cfg.workspaceRoot, '00-收件箱（飞书与临时文件）', allInbox);
+  const allInboxRaw = [];
+  walkFiles(inboxDir, root, '00-收件箱（飞书与临时文件）', allInboxRaw);
+  // Skip already-archived monthly temp files (03-临时保存（按月）) so triage focuses on unsorted inbox items
+  const allInbox = allInboxRaw.filter((f) => !f.p.includes('03-临时保存（按月）'));
   allInbox.sort((a, b) => b.m - a.m);
-  const sample = allInbox.slice(0, Math.min(Number(maxItems) || 50, 200));
+  const sample = allInbox.slice(0, Math.min(Number(maxItems) || 60, 200));
 
-  if (overrideTargetDir && !isPathInsideRoot(overrideTargetDir, cfg.workspaceRoot)) {
-    return { mode, scanned: 0, proposedCount: 0, llmNote: '', proposals: [], applied: [], error: '安全拦截：指定的目标目录超出工作区范围' };
+  // Build per-directory base filename set so duplicate (1)/(2) detection ONLY fires when the original exists in the same folder
+  const siblingsByDir = new Map();
+  for (const f of allInbox) {
+    const dirKey = path.dirname(f.p).toLowerCase();
+    if (!siblingsByDir.has(dirKey)) siblingsByDir.set(dirKey, new Set());
+    if (!/\s*[\(（]\d+[\)）]/.test(f.n)) {
+      siblingsByDir.get(dirKey).add(f.n.toLowerCase());
+    }
   }
 
   const proposals = [];
   const unmatchedForLlm = [];
 
+  // Single Source of Truth (L1-P-001 #1): reuse unified classifyFileForRoute (with books, self-learning memory, exact project/series/alias matching, CAD red line)
   for (const f of sample) {
-    const fullSrc = path.join(cfg.workspaceRoot, f.p);
-    const name = f.n;
-    const ext = f.e;
-    if (f.cad) {
+    const fullSrc = path.join(root, f.p);
+    const dirKey = path.dirname(f.p).toLowerCase();
+    const cls = classifyFileForRoute(f.n, f.m, projects, cfg, {
+      memory,
+      siblingBaseNames: siblingsByDir.get(dirKey),
+    });
+
+    if (cls.destKind === 'cad_protected') {
       proposals.push({
         sourcePath: fullSrc,
         relPath: f.p,
-        name,
+        name: f.n,
         targetDir: '',
         action: 'SKIP_CAD_PROTECTED',
-        reason: '原生 Creo/SolidWorks 文件，遵守 CAD 红线保持原目录不动',
+        destKind: 'cad_protected',
+        reason: cls.reason,
         confidence: 'high',
       });
       continue;
     }
-    if (CREO_LOG_RE.test(name)) {
+
+    if (cls.destKind === 'junk') {
+      const dateTag = new Date().toISOString().slice(0, 10);
       proposals.push({
         sourcePath: fullSrc,
         relPath: f.p,
-        name,
-        targetDir: path.join(cfg.workspaceRoot, '99-待确认清理区', 'Creo历史日志', '来自收件箱'),
+        name: f.n,
+        targetDir: path.join(VAULT_RECYCLE_DIR, dateTag),
         action: 'MOVE',
-        reason: 'Creo 运行日志/临时文件 -> 隔离区',
+        destKind: 'junk',
+        reason: cls.reason,
         confidence: 'high',
       });
       continue;
     }
-    if (/\(\d+\)|（\d+）|副本/.test(name)) {
+
+    if (cls.destKind === 'project' || cls.destKind === 'domain') {
       proposals.push({
         sourcePath: fullSrc,
         relPath: f.p,
-        name,
-        targetDir: path.join(cfg.workspaceRoot, '99-待确认清理区', '下载重复副本'),
+        name: f.n,
+        targetDir: cls.targetDir,
         action: 'MOVE',
-        reason: '疑似重复下载副本 -> 隔离区',
+        destKind: cls.destKind,
+        reason: cls.reason,
         confidence: 'high',
       });
       continue;
     }
-    if (/报价|BOM/i.test(name)) {
-      proposals.push({
-        sourcePath: fullSrc,
-        relPath: f.p,
-        name,
-        targetDir: path.join(cfg.workspaceRoot, '06-供应商与报价', '01-报价信息', '来自收件箱整理'),
-        action: 'MOVE',
-        reason: '命中报价/BOM 关键词 -> 06-供应商与报价',
-        confidence: 'high',
-      });
-      continue;
-    }
-    if (/发票|报销|电子普通发票|增值税/i.test(name)) {
-      proposals.push({
-        sourcePath: fullSrc,
-        relPath: f.p,
-        name,
-        targetDir: path.join(cfg.workspaceRoot, '07-报销招聘与交接', '01-报销与发票', '来自收件箱整理'),
-        action: 'MOVE',
-        reason: '命中发票/报销关键词 -> 07-报销招聘与交接',
-        confidence: 'high',
-      });
-      continue;
-    }
-    if (/结构工程师|求职|简历|面试/i.test(name)) {
-      proposals.push({
-        sourcePath: fullSrc,
-        relPath: f.p,
-        name,
-        targetDir: path.join(cfg.workspaceRoot, '07-报销招聘与交接', '02-招聘与面试', '来自收件箱整理'),
-        action: 'MOVE',
-        reason: '命中招聘/面试关键词 -> 07-报销招聘与交接',
-        confidence: 'high',
-      });
-      continue;
-    }
-    if (/评审|打样|手板|可行性评估/i.test(name)) {
-      proposals.push({
-        sourcePath: fullSrc,
-        relPath: f.p,
-        name,
-        targetDir: path.join(cfg.workspaceRoot, '05-预研专利与打样打印', '05-结构评审与打样'),
-        action: 'MOVE',
-        reason: '命中评审/打样关键词 -> 05-预研专利与打样打印',
-        confidence: 'high',
-      });
-      continue;
-    }
-    if (ext === '.3mf') {
-      proposals.push({
-        sourcePath: fullSrc,
-        relPath: f.p,
-        name,
-        targetDir: path.join(cfg.workspaceRoot, '05-预研专利与打样打印', '06-3D打印', '来自收件箱整理'),
-        action: 'MOVE',
-        reason: '3MF 切片打印文件 -> 05-预研专利与打样打印/06-3D打印',
-        confidence: 'high',
-      });
-      continue;
-    }
-    const mCode = name.match(MODEL_CODE_RE);
-    if (mCode) {
-      const codeUpper = mCode[1].toUpperCase();
-      const proj = modelMap.get(codeUpper);
-      if (proj) {
-        proposals.push({
-          sourcePath: fullSrc,
-          relPath: f.p,
-          name,
-          targetDir: path.join(proj['路径'], '收件箱归入'),
-          action: 'MOVE',
-          reason: `匹配项目型号 ${codeUpper} -> ${proj['文件夹名']}`,
-          confidence: 'high',
-        });
-        continue;
-      }
-    }
-    unmatchedForLlm.push({ f, fullSrc });
+
+    unmatchedForLlm.push({ f, fullSrc, fallbackReason: cls.reason });
   }
 
   let llmNote = '';
   if (enableAi && unmatchedForLlm.length > 0) {
     const batch = unmatchedForLlm.slice(0, 20);
-    const domainList = DOMAIN_META.filter(
-      (d) => !d.name.startsWith('09-') && !d.name.startsWith('99-') && !d.name.startsWith('00-')
-    )
-      .map((d) => `- ${d.name}: ${d.role}`)
+    const activeProjs = projects
+      .filter((p) => p['状态'] === '2026活跃' || p['状态'] === '专项' || p['状态'] === '2025归档')
+      .map((p) => `- PROJECT:${p['文件夹名']} (型号:${p['产品型号'] || '无'}, 状态:${p['状态']})`)
       .join('\n');
-    const fileLines = batch.map((x, idx) => `${idx + 1}. ${x.f.n} (路径: ${x.f.p})`).join('\n');
-    const llmRes = await callLlm([
-      {
-        role: 'system',
-        content:
-          '你是机械结构工程师的资料归档助手。根据文件名判断最适合归入的一级目录，仅返回 JSON 数组：[{"index":1,"domain":"目录名或KEEP_INBOX","reason":"简短中文原因"}]。不确定就返回 KEEP_INBOX。',
-      },
-      {
-        role: 'user',
-        content: `可选目录：\n${domainList}\n\n待分类文件：\n${fileLines}`,
-      },
-    ]);
+    const domainTargets = {
+      'DOMAIN:报价信息': path.join(root, '06-供应商与报价', '01-报价信息', '自动归档'),
+      'DOMAIN:供应商与模具': path.join(root, '06-供应商与报价', '02-供应商报告与资料', '自动归档'),
+      'DOMAIN:评审打样与规格': path.join(root, '05-预研专利与打样打印', '05-结构评审与打样'),
+      'DOMAIN:3D打印': path.join(root, '05-预研专利与打样打印', '06-3D打印', '自动归档'),
+      'DOMAIN:专利': path.join(root, '05-预研专利与打样打印', '03-专利文件', '自动归档'),
+      'DOMAIN:书籍与学习': path.join(root, '08-学习培训与AI资料', '01-工程培训与学习'),
+      'DOMAIN:AI资料': path.join(root, '08-学习培训与AI资料', '02-AI与智能体实践'),
+      'DOMAIN:报销发票': path.join(root, '07-报销招聘与交接', '01-报销与发票', '自动归档'),
+      'DOMAIN:招聘面试': path.join(root, '07-报销招聘与交接', '02-招聘与面试', '自动归档'),
+      'DOMAIN:标准件与参考模型': path.join(root, '04-标准件与工作模板', '05-手机与相机参考模型'),
+    };
+    const domainList = Object.keys(domainTargets).map((k) => `- ${k}`).join('\n');
+    const fileLines = batch.map((x, idx) => `${idx + 1}. ${x.f.n}`).join('\n');
+    const llmRes = await callLlm(
+      [
+        {
+          role: 'system',
+          content:
+            '你是机械结构研发文件归档专家。只能从提供的 PROJECT:xxx 或 DOMAIN:xxx 列表中选择最明确、有直接依据的目标；如果没有明确证据，必须返回 KEEP_INBOX，绝不乱猜。仅返回 JSON 数组：[{"index":1,"target":"PROJECT:xxx 或 DOMAIN:xxx 或 KEEP_INBOX","reason":"简短中文依据"}]。',
+        },
+        {
+          role: 'user',
+          content: `可选项目：\n${activeProjs}\n\n可选业务目录：\n${domainList}\n\n待研判文件：\n${fileLines}`,
+        },
+      ],
+      { auditLabel: 'inbox_triage' }
+    );
     if (llmRes.ok) {
       const modeTag = llmRes.mode === 'online' ? '在线模型' : '本地模型';
-      llmNote = `${modeTag}(${llmRes.model}) 已辅助研判 ${batch.length} 个未命中规则文件`;
+      llmNote = `${modeTag}(${llmRes.model}) 已精准研判 ${batch.length} 个未命中规则文件`;
       try {
         const jsonMatch = llmRes.content.match(/\[[\s\S]*\]/);
         const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : [];
         for (const item of parsed) {
           const entry = batch[(item.index || 0) - 1];
-          if (!entry) continue;
-          const validDom = DOMAIN_META.find((d) => d.name === item.domain);
-          if (validDom && !validDom.name.startsWith('00-') && !validDom.name.startsWith('09-')) {
+          if (!entry || !item.target || item.target === 'KEEP_INBOX') continue;
+          const t = String(item.target).trim();
+          if (domainTargets[t]) {
             proposals.push({
               sourcePath: entry.fullSrc,
               relPath: entry.f.p,
               name: entry.f.n,
-              targetDir: path.join(cfg.workspaceRoot, validDom.name, 'AI建议归入'),
+              targetDir: domainTargets[t],
               action: 'MOVE',
-              reason: `[${modeTag} ${llmRes.model}] ${item.reason || ''}`,
+              destKind: 'domain',
+              reason: `[${modeTag} ${llmRes.model}] ${item.reason || t}`,
               confidence: 'llm',
             });
+          } else if (t.startsWith('PROJECT:')) {
+            const pName = t.slice('PROJECT:'.length).trim();
+            const pm = projects.find((p) => p['文件夹名'] === pName);
+            if (pm) {
+              proposals.push({
+                sourcePath: entry.fullSrc,
+                relPath: entry.f.p,
+                name: entry.f.n,
+                targetDir: path.join(pm['路径'], '自动归档'),
+                action: 'MOVE',
+                destKind: 'project',
+                reason: `[${modeTag} ${llmRes.model}] ${item.reason || pm['文件夹名']}`,
+                confidence: 'llm',
+              });
+            }
           }
         }
       } catch {
-        llmNote += '（模型返回非标准 JSON，已跳过未解析项）';
+        llmNote += '（模型返回非标准 JSON，已保守保留未命中项）';
       }
     } else {
       llmNote = `模型调用未就绪：${llmRes.error}`;
@@ -2890,14 +2859,82 @@ export function saveProjectRegistry(reg) {
   return reg;
 }
 
+export function recordRecentShortcut(targetPath, { label = '', kind = '', maxItems = 8 } = {}) {
+  if (!targetPath) return (loadConfig().shortcuts || []).slice(0, maxItems);
+  const cfg = loadConfig();
+  let resolved = path.resolve(String(targetPath));
+  try {
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      resolved = path.dirname(resolved);
+    }
+  } catch {}
+  const normKey = resolved.toLowerCase().replace(/\\+$/, '');
+  const cur = Array.isArray(cfg.shortcuts) ? [...cfg.shortcuts] : [];
+  const existingIdx = cur.findIndex((s) => String(s.path || '').toLowerCase().replace(/\\+$/, '') === normKey);
+
+  let item;
+  if (existingIdx >= 0) {
+    item = { ...cur[existingIdx], lastUsedAt: Date.now() };
+    if (label) item.label = label;
+    cur.splice(existingIdx, 1);
+  } else {
+    const baseName = path.basename(resolved) || resolved;
+    const isTemp = /00-收件箱|01-最新收到|02-保存自动分类|03-临时保存|99-待确认清理区/.test(resolved);
+    const isProj = /01-进行中的项目|02-专项与大客户项目|03-历史项目归档/.test(resolved);
+    const inferredLabel = label || (resolved.length <= 3 ? `工作区根目录 (${resolved.slice(0, 2)})` : baseName);
+    item = {
+      id: 'sc-' + Date.now().toString(36),
+      label: inferredLabel,
+      path: resolved,
+      kind: kind || (isTemp ? 'temp' : isProj ? 'project' : 'domain'),
+      lastUsedAt: Date.now(),
+    };
+  }
+
+  const next = [item, ...cur].slice(0, Math.max(1, Number(maxItems) || 8));
+  const saved = saveConfig({ shortcuts: next });
+  return (saved.shortcuts || next).slice(0, Math.max(1, Number(maxItems) || 8));
+}
+
 export function listProjectsWithRegistry() {
   const projects = loadProjects();
   const reg = loadProjectRegistry();
-  return projects.map((p) => {
+  const cfg = loadConfig();
+  // Compute real latest file mtime per project from cached index for exact recent-activity sorting
+  const latestByProjPath = new Map();
+  try {
+    const idx = buildFileIndex(false);
+    for (const p of projects) {
+      const rel = path.relative(cfg.workspaceRoot, p['路径'] || '').toLowerCase();
+      if (rel) latestByProjPath.set(rel + path.sep, { key: p['路径'].toLowerCase(), maxM: 0 });
+    }
+    const entries = [...latestByProjPath.entries()];
+    for (const f of idx.files || []) {
+      const pl = String(f.p || '').toLowerCase();
+      for (const [prefix, obj] of entries) {
+        if (pl.startsWith(prefix) && f.m > obj.maxM) {
+          obj.maxM = f.m;
+          break;
+        }
+      }
+    }
+  } catch {}
+  const maxMByPath = new Map();
+  for (const obj of latestByProjPath.values()) {
+    if (obj.maxM > 0) maxMByPath.set(obj.key, obj.maxM);
+  }
+
+  const enriched = projects.map((p) => {
     const key = String(p['路径'] || '').toLowerCase();
     const meta = reg.byPath[key] || {};
+    const liveMs = maxMByPath.get(key) || (p['最近更新'] ? Date.parse(String(p['最近更新']).replace(/\//g, '-')) || 0 : 0);
+    const latestDisplay = liveMs
+      ? new Date(liveMs).toISOString().slice(0, 16).replace('T', ' ')
+      : String(p['最近更新'] || '');
     return {
       ...p,
+      latestMtimeMs: liveMs,
+      '最近更新': latestDisplay || p['最近更新'],
       externalId: meta.externalId || '',
       officialName: meta.officialName || '',
       stage: meta.stage || '',
@@ -2905,6 +2942,9 @@ export function listProjectsWithRegistry() {
       aliases: Array.isArray(meta.aliases) ? meta.aliases : [],
     };
   });
+  // Most recently active projects ALWAYS appear first
+  enriched.sort((a, b) => (b.latestMtimeMs || 0) - (a.latestMtimeMs || 0));
+  return enriched;
 }
 
 function sanitizeFolderName(name) {

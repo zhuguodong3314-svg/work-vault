@@ -1,5 +1,6 @@
-# Work Vault - Persistent Warm Explorer Foreground Worker
-# Compiles Win32 P/Invoke ONCE at server boot -> <100ms instant folder popup, even over F11 fullscreen browsers!
+﻿# Work Vault - Persistent Warm Explorer Foreground Worker (STA Shell32)
+# Uses SHOpenFolderAndSelectItems so clicking "定位" ALWAYS highlights & scrolls to the exact file,
+# even when the parent folder is already open in File Explorer, and forces the window above fullscreen browsers.
 $ErrorActionPreference = 'SilentlyContinue'
 
 Add-Type -TypeDefinition @"
@@ -29,7 +30,27 @@ public static class VaultWin32 {
   [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
   [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
-  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+  // Native Shell32 precise file reveal & selection API (reuses existing Explorer window & updates selection!)
+  [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+  public static extern IntPtr ILCreateFromPathW(string pszPath);
+
+  [DllImport("shell32.dll")]
+  public static extern void ILFree(IntPtr pidl);
+
+  [DllImport("shell32.dll")]
+  public static extern int SHOpenFolderAndSelectItems(IntPtr pidlFolder, uint cidl, IntPtr[] apidl, uint dwFlags);
+
+  public static int SelectExactFile(string fullPath) {
+    IntPtr pidl = ILCreateFromPathW(fullPath);
+    if (pidl == IntPtr.Zero) return -1;
+    try {
+      // cidl = 0 tells Shell32 to open the parent folder and precisely select + scroll to pidl itself
+      return SHOpenFolderAndSelectItems(pidl, 0, null, 0);
+    } finally {
+      ILFree(pidl);
+    }
+  }
 }
 "@
 
@@ -53,8 +74,9 @@ function Get-ExplorerWindows {
           $fp = ''
           try { $fp = [string]$w.Document.Folder.Self.Path } catch {}
           $list += [PSCustomObject]@{
-            Hwnd = [IntPtr]([int64]$w.HWND)
-            Path = (Normalize-Path $fp)
+            ComWin = $w
+            Hwnd   = [IntPtr]([int64]$w.HWND)
+            Path   = (Normalize-Path $fp)
           }
         }
       } catch {}
@@ -63,6 +85,21 @@ function Get-ExplorerWindows {
     $script:ShellApp = New-Object -ComObject Shell.Application
   }
   return $list
+}
+
+function Select-ItemInComWindow($comWin, [string]$fileName) {
+  if (-not $comWin -or -not $fileName) { return $false }
+  try {
+    $doc = $comWin.Document
+    if (-not $doc) { return $false }
+    $item = $doc.Folder.ParseName($fileName)
+    if ($item) {
+      # 1=Select, 4=Deselect all others, 8=EnsureVisible, 16=Focus => 29
+      $doc.SelectItem($item, 29)
+      return $true
+    }
+  } catch {}
+  return $false
 }
 
 function Bring-ToFront([IntPtr]$hwnd) {
@@ -76,7 +113,6 @@ function Bring-ToFront([IntPtr]$hwnd) {
   $attFg = $false
   $attTarget = $false
   try {
-    # Harmless virtual Alt tap releases Windows Foreground Lock over F11 fullscreen windows
     [VaultWin32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
     [VaultWin32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
 
@@ -94,7 +130,6 @@ function Bring-ToFront([IntPtr]$hwnd) {
     }
 
     $flags = [VaultWin32]::SWP_NOMOVE -bor [VaultWin32]::SWP_NOSIZE -bor [VaultWin32]::SWP_SHOWWINDOW
-    # Lift above F11 fullscreen band, force focus, then restore normal Z-order
     [void][VaultWin32]::SetWindowPos($hwnd, [VaultWin32]::HWND_TOPMOST, 0, 0, 0, 0, $flags)
     [void][VaultWin32]::BringWindowToTop($hwnd)
     [VaultWin32]::SwitchToThisWindow($hwnd, $true)
@@ -112,25 +147,41 @@ function Open-And-Focus([string]$targetPath) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $isDir = Test-Path -LiteralPath $targetPath -PathType Container
   $folderPath = if ($isDir) { $targetPath } else { Split-Path -Parent $targetPath }
+  $fileName = if ($isDir) { '' } else { Split-Path -Leaf $targetPath }
   $normFolder = Normalize-Path $folderPath
 
   $before = Get-ExplorerWindows
   $beforeSet = @{}
   foreach ($item in $before) { $beforeSet[$item.Hwnd.ToInt64()] = $true }
+  $existing = $before | Where-Object { $_.Path -eq $normFolder } | Select-Object -First 1
 
-  # If directory is already open in an Explorer window/tab, activate it instantaneously!
   if ($isDir) {
-    $existing = $before | Where-Object { $_.Path -eq $normFolder } | Select-Object -First 1
     if ($existing) {
       Bring-ToFront $existing.Hwnd
       $fgNow = [VaultWin32]::GetForegroundWindow()
-      [Console]::Out.WriteLine("OK existing ms=$($sw.ElapsedMilliseconds) hwnd=$($existing.Hwnd) fg=$($fgNow)")
+      [Console]::Out.WriteLine("OK existing_dir ms=$($sw.ElapsedMilliseconds) hwnd=$($existing.Hwnd) fg=$($fgNow)")
       [Console]::Out.Flush()
       return
     }
     Start-Process explorer.exe -WindowStyle Normal -ArgumentList ('"' + $targetPath + '"')
   } else {
-    Start-Process explorer.exe -WindowStyle Normal -ArgumentList ('/select,"' + $targetPath + '"')
+    # File locate: if parent folder is ALREADY open, select exact item directly via COM + Shell32!
+    if ($existing) {
+      $selOk = Select-ItemInComWindow $existing.ComWin $fileName
+      if (-not $selOk) { [void][VaultWin32]::SelectExactFile($targetPath) }
+      Bring-ToFront $existing.Hwnd
+      # Re-confirm selection right after bringing to front
+      [void](Select-ItemInComWindow $existing.ComWin $fileName)
+      $fgNow = [VaultWin32]::GetForegroundWindow()
+      [Console]::Out.WriteLine("OK selected_existing ms=$($sw.ElapsedMilliseconds) hwnd=$($existing.Hwnd) fg=$($fgNow) file=$($fileName)")
+      [Console]::Out.Flush()
+      return
+    }
+    # Parent folder not open yet: invoke native Shell32 SHOpenFolderAndSelectItems (with explorer /select fallback)
+    $hr = [VaultWin32]::SelectExactFile($targetPath)
+    if ($hr -ne 0) {
+      Start-Process explorer.exe -WindowStyle Normal -ArgumentList ('/select,"' + $targetPath + '"')
+    }
   }
 
   # Fast poll (every 35ms up to 1.8s) for the newly opened window/tab
@@ -140,20 +191,25 @@ function Open-And-Focus([string]$targetPath) {
     $now = Get-ExplorerWindows
     $hit = $now | Where-Object { ($_.Path -eq $normFolder) -and (-not $beforeSet.ContainsKey($_.Hwnd.ToInt64())) } | Select-Object -First 1
     if (-not $hit) {
-      $hit = $now | Where-Object { -not $beforeSet.ContainsKey($_.Hwnd.ToInt64()) } | Select-Object -First 1
+      $hit = $now | Where-Object { $_.Path -eq $normFolder } | Select-Object -First 1
     }
     if (-not $hit) {
-      $hit = $now | Where-Object { $_.Path -eq $normFolder } | Select-Object -First 1
+      $hit = $now | Where-Object { -not $beforeSet.ContainsKey($_.Hwnd.ToInt64()) } | Select-Object -First 1
     }
     if ($hit) { break }
   }
 
   if ($hit) {
+    if (-not $isDir -and $fileName) {
+      [void](Select-ItemInComWindow $hit.ComWin $fileName)
+    }
     Bring-ToFront $hit.Hwnd
-    # Verify foreground once more 60ms later in case Win11 Explorer tab chrome finished initializing
     if ([VaultWin32]::GetForegroundWindow() -ne $hit.Hwnd) {
       Start-Sleep -Milliseconds 60
       Bring-ToFront $hit.Hwnd
+    }
+    if (-not $isDir -and $fileName) {
+      [void](Select-ItemInComWindow $hit.ComWin $fileName)
     }
     $fgNow = [VaultWin32]::GetForegroundWindow()
     [Console]::Out.WriteLine("OK opened ms=$($sw.ElapsedMilliseconds) hwnd=$($hit.Hwnd) fg=$($fgNow)")

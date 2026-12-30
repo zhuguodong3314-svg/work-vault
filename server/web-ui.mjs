@@ -35,6 +35,7 @@ import {
   probeLocalLlm,
   queryAuditLogs,
   rebuildWorkspaceIndex,
+  recordRecentShortcut,
   saveConfig,
   searchVault,
   summarizeWithLocalLlm,
@@ -144,7 +145,7 @@ function ensureExplorerWorker() {
   explorerWorkerReady = false;
   const child = spawn(
     'powershell.exe',
-    ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', workerPs1],
+    ['-STA', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', workerPs1],
     { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
   );
   child.stdout.on('data', (buf) => {
@@ -239,9 +240,37 @@ const server = http.createServer(async (req, res) => {
         startedAt: STARTED_AT,
         domains: DOMAIN_META,
         projects: listProjectsWithRegistry(),
-        shortcuts: cfg.shortcuts || [],
+        shortcuts: (cfg.shortcuts || []).slice(0, 8),
         uiTheme: cfg.uiTheme === 'light' ? 'light' : 'dark',
+        settings: {
+          autoWatchEnabled: Boolean(cfg.intake?.autoWatchEnabled),
+          syncRecentDays: Number(cfg.intake?.syncRecentDays || 14),
+          dailyOnlineLimit: Number(cfg.llm?.dailyOnlineLimit ?? 100),
+          workspaceRoot: cfg.workspaceRoot,
+        },
         mcpSnippet: getLocalClientMcpSnippet(),
+      });
+      return;
+    }
+    if (req.method === 'POST' && u.pathname === '/api/settings/general') {
+      const body = await readJsonBody(req);
+      const patch = {};
+      if (body.autoWatchEnabled !== undefined || body.syncRecentDays !== undefined) {
+        patch.intake = {};
+        if (body.autoWatchEnabled !== undefined) patch.intake.autoWatchEnabled = Boolean(body.autoWatchEnabled);
+        if (body.syncRecentDays !== undefined) patch.intake.syncRecentDays = Math.max(1, Math.min(365, Number(body.syncRecentDays) || 14));
+      }
+      if (body.dailyOnlineLimit !== undefined) {
+        patch.llm = { dailyOnlineLimit: Math.max(0, Math.min(5000, Number(body.dailyOnlineLimit) || 100)) };
+      }
+      const saved = saveConfig(patch);
+      reply(200, {
+        ok: true,
+        settings: {
+          autoWatchEnabled: Boolean(saved.intake?.autoWatchEnabled),
+          syncRecentDays: Number(saved.intake?.syncRecentDays || 14),
+          dailyOnlineLimit: Number(saved.llm?.dailyOnlineLimit ?? 100),
+        },
       });
       return;
     }
@@ -264,24 +293,16 @@ const server = http.createServer(async (req, res) => {
         const p = String(body.path || '').trim();
         const label = String(body.label || '').trim() || path.basename(p);
         if (!p) { reply(200, { ok: false, error: '路径不能为空' }); return; }
-        const existsIdx = nextList.findIndex((s) => s.path.toLowerCase() === p.toLowerCase());
-        if (existsIdx === -1) {
-          nextList.push({
-            id: 'sc-' + Date.now().toString(36),
-            label,
-            path: p,
-            kind: body.kind || 'custom',
-          });
-        } else {
-          nextList[existsIdx].label = label;
-        }
+        const shortcuts = recordRecentShortcut(p, { label, kind: body.kind || '', maxItems: 8 });
+        reply(200, { ok: true, shortcuts });
+        return;
       } else if (body.action === 'remove') {
         nextList = nextList.filter((s) => s.id !== body.id && s.path.toLowerCase() !== String(body.path || '').toLowerCase());
       } else if (Array.isArray(body.shortcuts)) {
-        nextList = body.shortcuts;
+        nextList = body.shortcuts.slice(0, 8);
       }
-      const saved = saveConfig({ shortcuts: nextList });
-      reply(200, { ok: true, shortcuts: saved.shortcuts });
+      const saved = saveConfig({ shortcuts: nextList.slice(0, 8) });
+      reply(200, { ok: true, shortcuts: (saved.shortcuts || []).slice(0, 8) });
       return;
     }
     if (req.method === 'POST' && u.pathname === '/api/shortcuts/launch-desktop-dock') {
@@ -380,7 +401,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && u.pathname === '/api/open') {
       const body = await readJsonBody(req);
-      sendJson(res, 200, openInExplorer(body.path));
+      const r = openInExplorer(body.path);
+      if (r.ok && body.trackRecent !== false) {
+        r.shortcuts = recordRecentShortcut(r.opened, { label: body.label || '', kind: body.kind || '', maxItems: 8 });
+      }
+      sendJson(res, 200, r);
       return;
     }
     if (req.method === 'POST' && u.pathname === '/api/rebuild') {
